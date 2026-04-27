@@ -10,10 +10,10 @@ abstract class TaskType {
   def getTargetFileExtension: String
   def targetFilesFilter(f: FileStatus) : Boolean
   def inputFilesFilter(f: FileStatus): Boolean = {
-    smallfileFilter(f)
+    !f.isDirectory && smallfileFilter(f) && !targetFilesFilter(f)
   }
   def smallfileFilter(f: FileStatus): Boolean = {
-    f.getLen < SMALL_FILE_LEN_THRESHOLD
+    f.getLen > 0 && f.getLen < SMALL_FILE_LEN_THRESHOLD
   }
   def newTargetPaths(intputPath :Path, numMerged :Int) :  Array[Path]
 }
