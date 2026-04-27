@@ -1,7 +1,7 @@
 package com.soso.mergetool
 
 import java.util
-import java.util.concurrent.{LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{Callable, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
 
 import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
 import org.apache.spark.{SparkConf, SparkContext}
@@ -16,14 +16,13 @@ class FileMerger {
   val LOG: Logger = LoggerFactory.getLogger(this.getClass)
 
   val workPath = "/tmp/hdfs_mergetool" // 集群tmp目录
-  val TOTAL_LEN_THRESHOLD: Long = 1024L * 1024 * 1024 // 1gb
   val BLOCK_SIZE: Long = 256L * 1024 * 1024
 
   // 线程池并发提交job
   val pool = new ThreadPoolExecutor(1, 10, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue[Runnable]())
 
   val sparkConf = new SparkConf().setAppName("Hubble small hdfs files merge task")
-                                 .set("spark.sql.parquet.compression.codec gzip", "gzip")
+                                 .set("spark.sql.parquet.compression.codec", "gzip")
 
   val sc = new SparkContext(sparkConf)
   val sqlContext = new SQLContext(sc)
@@ -37,33 +36,21 @@ class FileMerger {
   def run(args: Array[String]): Unit = {
     
     fileSystem.mkdirs(new Path(workPath))
-    
-    var allTaskCtxs:Stream[TaskContext] = null
-    
-    // 获取参数中配置的待合并目录
     val dbPaths = getDbPathFromArgs(args)
-    
-    // 遍历待合并目录找出所有需要合并的子目录，生成对应的task
-    for(dbPath <- dbPaths){
-        if(null==allTaskCtxs){
-           allTaskCtxs = getPartitions(dbPath)
-        }  else {
-           allTaskCtxs = allTaskCtxs.append(getPartitions(dbPath))
-        }
-    }
+    val allTaskCtxs = dbPaths.toStream.flatMap(getPartitions)
     
     // 保障所有tmp目录下不存在残留文件，如果存在则先删除之
     val partitions = allTaskCtxs.filter(context => {
-      val f = context.inputPath
       if (!context.tmpPath.toString.contains(workPath)) {
-        // It's a programmatic error, shouldn't happen.
-        LOG.error("tmp path {} is invalid! filtered..", f)
+        LOG.error("tmp path {} is invalid! filtered..", context.tmpPath)
         false
       } else {
         // clean up and prepare
         if (fileSystem.exists(context.tmpPath)) {
           LOG.warn("tmp path {} exists! removing it and then we can restart the task", context.tmpPathStr)
-          fileSystem.delete(context.tmpPath, true)
+          if (!fileSystem.delete(context.tmpPath, true)) {
+            throw new RuntimeException("failed to cleanup tmp path: " + context.tmpPathStr)
+          }
         }
         true
       }
@@ -71,12 +58,14 @@ class FileMerger {
     
     // 提交任务
     LOG.info("submit "+partitions.size+" tasks.")
-    for (context <- partitions) {
+    val futures = for (context <- partitions) yield {
       LOG.info("Task info ============== ")
       LOG.info("inputPath: "+context.inputStr)
       LOG.info("inputSize: "+context.inputFiles.size)
       LOG.info("tmpPath: "+context.tmpPathStr)
-      pool.submit(context.getTask())
+      pool.submit(new Callable[Unit] {
+        override def call(): Unit = context.runTask()
+      })
     }
     
     Runtime.getRuntime().addShutdownHook(new Thread(new Runnable {
@@ -87,7 +76,10 @@ class FileMerger {
     
     pool.shutdown()
     LOG.info("waiting job to be finished!")
-    pool.awaitTermination(1L, TimeUnit.HOURS)
+    futures.foreach(_.get())
+    if (!pool.awaitTermination(7L, TimeUnit.DAYS)) {
+      throw new RuntimeException("timeout waiting merge tasks to finish")
+    }
     sc.stop()
     LOG.info("successfully finished!")
   }
@@ -194,8 +186,16 @@ class FileMerger {
       // https://parquet.apache.org/documentation/latest/
       val bytes = new Array[Byte](4)
       val inputStream = fileSystem.open(files(0).getPath)
-      inputStream.read(bytes)
-      inputStream.close()
+      try {
+        var offset = 0
+        while (offset < 4) {
+          val n = inputStream.read(bytes, offset, 4 - offset)
+          if (n < 0) throw new RuntimeException("failed to read parquet magic number")
+          offset += n
+        }
+      } finally {
+        inputStream.close()
+      }
       if (util.Arrays.equals(ParquetTaskType.PARQUET_MAGIC_NUMBER, bytes)) {
         ParquetTaskType
       } else {

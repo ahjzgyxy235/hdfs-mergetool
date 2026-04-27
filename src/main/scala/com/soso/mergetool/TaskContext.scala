@@ -17,19 +17,9 @@ abstract class TaskContext(val fileMerger: FileMerger, val fileSystem: FileSyste
   /**
    * file merge task
    */
-  def getTask(): Runnable =  new Runnable {
-      
-    val alertPOPList = "" 
-      
-    // 合并任务分为3个步骤
-    // step 1: 读取imput目录下的小文件，合并成大文件并输出到tmp目录。 如果在这一步任务失败，可以直接重启任务，不会产生数据异常
-    // step 2: 将tmp目录下的合并后的大文件move到input目录。        如果在这一步任务失败，需要手动删除已经move的大文件然后重启任务，才能保证数据合并准确性
-    // step 3: 删除input目录下的原始小文件。                     如果在这一步任务失败，需要手动删除input下的原始小文件，才能保证数据合并准确性，不需要重启任务
-    override def run(): Unit = {
-      
+  def runTask(): Unit = {
       if (!tmpPathStr.contains(fileMerger.workPath)) {
-          LOG.warn("tmp path {} is invalid!", tmpPathStr)
-          return
+          throw new RuntimeException("tmp path is invalid: " + tmpPathStr)
       }
       LOG.info("start writing, input:" + inputStr + ", tmp path:" + tmpPathStr)
       
@@ -45,7 +35,8 @@ abstract class TaskContext(val fileMerger: FileMerger, val fileSystem: FileSyste
       
       LOG.info("finished writing files")
     
-      val tmpNewFiles = fileSystem.listStatus(tmpPath).filter(f => f.getPath.toString.endsWith(taskType.getTargetFileExtension))
+      val tmpNewFiles = fileSystem.listStatus(tmpPath)
+                                 .filter(f => f.isFile && f.getPath.toString.endsWith(taskType.getTargetFileExtension))
           
       val targetPaths = taskType.newTargetPaths(inputPath, tmpNewFiles.length)
       
@@ -58,7 +49,9 @@ abstract class TaskContext(val fileMerger: FileMerger, val fileSystem: FileSyste
       // step 2
       for(i <- 0.until(tmpNewFiles.length)) {
           try {
-             fileSystem.rename(tmpNewFiles(i).getPath, targetPaths(i))
+             if (!fileSystem.rename(tmpNewFiles(i).getPath, targetPaths(i))) {
+                 throw new RuntimeException("rename failed: " + tmpNewFiles(i).getPath + " -> " + targetPaths(i))
+             }
              LOG.info("renamed file " + tmpNewFiles(i).getPath + " to " + targetPaths(i))
           } catch {
               case e: Throwable => {
@@ -70,13 +63,17 @@ abstract class TaskContext(val fileMerger: FileMerger, val fileSystem: FileSyste
     
       LOG.info("cleaning up...")
       LOG.info("deleting tmp path {}", tmpPath)
-      fileSystem.delete(tmpPath, true)
+      if (fileSystem.exists(tmpPath) && !fileSystem.delete(tmpPath, true)) {
+          throw new RuntimeException("failed to delete tmp path: " + tmpPath)
+      }
       
       // step 3
       var deleteSuccess:Boolean = true
       inputFiles.foreach(f => {
           try {
-              fileSystem.delete(f.getPath, false)
+              if (!fileSystem.delete(f.getPath, false)) {
+                  throw new RuntimeException("failed to delete input file: " + f.getPath)
+              }
               LOG.info("deleting input file {}", f.getPath)
           } catch {
               case e: Throwable => {
@@ -92,7 +89,6 @@ abstract class TaskContext(val fileMerger: FileMerger, val fileSystem: FileSyste
       }
       
       LOG.info("job succeeded!")  
-    }
   }
 }
 
@@ -101,11 +97,6 @@ class ParquetTaskContext(fileMerger: FileMerger, fileSystem: FileSystem,
                          inputFiles: Array[FileStatus],
                          tmpPath: Path)
   extends TaskContext(fileMerger, fileSystem, inputPath, inputFiles, tmpPath, ParquetTaskType) {
-  
-  def newParquetRDD(src: String) = {
-     fileMerger.sqlContext.read.parquet(src)
-  }
-
   override def readWriteFile() = {
     var totalFileLength:Long = 0
     val inputFilePaths = inputFiles.map { f => {
